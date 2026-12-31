@@ -29,17 +29,22 @@ class PasswordResetLinkController extends Controller
      */
     public function store(Request $request): RedirectResponse
     {
-        // 1. Generate 6 digit OTP
-        $otp = rand(100000, 999999);
+        $request->validate([
+            'phone' => ['required', 'string', 'max:20'],
+        ]);
 
-        // 2. Cek apakah nomor telepon terdaftar di database
+        // 1. Cek apakah nomor telepon terdaftar di database
+        // Response is intentionally generic to avoid account enumeration (AUTH-008 / SEC-003)
         $user = User::where('phone', $request->phone)->first();
 
         if (! $user) {
-            throw ValidationException::withMessages([
-                'phone' => 'Nomor telepon tidak terdaftar.',
-            ]);
+            return redirect()->route('password.verify-otp')
+                ->with('phone', $request->phone)
+                ->with('status', 'Jika nomor telepon terdaftar, kode OTP telah dikirim.');
         }
+
+        // 2. Generate 6 digit OTP
+        $otp = random_int(100000, 999999);
 
         // 2. Simpan atau update OTP di database
         PasswordOtp::updateOrInsert(

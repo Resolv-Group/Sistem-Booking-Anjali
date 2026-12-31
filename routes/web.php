@@ -31,11 +31,11 @@ Route::post('register', [RegisteredUserController::class, 'store'])->name('auth.
 
 // Fitur : Forgot Password
 Route::get('/forgot-password', [PasswordResetLinkController::class, 'create'])->name('view.auth.forgot-password');
-Route::post('/forgot-password/request', [PasswordResetLinkController::class, 'store'])->name('password.email');
+Route::post('/forgot-password/request', [PasswordResetLinkController::class, 'store'])->middleware('throttle:5,1')->name('password.email');
 
 // Fitur : Verify Otp
 Route::get('/verify-otp', [VerifyOtpController::class, 'create'])->name('password.verify-otp');
-Route::post('/verify-otp/update', [VerifyOtpController::class, 'store'])->name('password.update-phone');
+Route::post('/verify-otp/update', [VerifyOtpController::class, 'store'])->middleware('throttle:5,1')->name('password.update-phone');
 
 // Landing - Login
 Route::get('/', function () {
@@ -148,7 +148,10 @@ Route::middleware(['auth', 'role:admin_kolaborasi'])->group(function () {
     // Fitur : Patient management
     Route::get('/admin-cabang/patient/list', [AdminKolaborasiController::class, 'PatientList'])->name('admin-cabang.patient.list');
     Route::get('/admin-cabang/patient/{id}', [AdminKolaborasiController::class, 'PatientDetail'])->name('admin-cabang.patient.detail');
+});
 
+// Authenticated shared routes (authorization enforced inside controller)
+Route::middleware(['auth'])->group(function () {
     Route::get('/bukti-transfer/{booking}', [BookingController::class, 'viewBuktiTransfer'])->name('bukti-transfer.view');
 });
 
@@ -189,12 +192,12 @@ Route::middleware(['auth', 'role:patient'])->group(function () {
     // Fitur : Booking
     Route::get('/booking', [BookingController::class, 'index'])->name('patient.booking.index');
     Route::get('/booking/form', [BookingController::class, 'create'])->name('patient.booking.form');
-    Route::post('/booking/form', [BookingController::class, 'store'])->name('patient.booking.store');
+    Route::post('/booking/form', [BookingController::class, 'store'])->middleware('throttle:10,1')->name('patient.booking.store');
     Route::view('/booking/form-pasien/selesai', 'pages.booking.patient.form-selesai')->name('patient.booking.form-selesai');
     Route::get('/booking/patient/my-booking', [BookingController::class, 'myBooking'])->name('patient.booking.my-booking');
     Route::get('/booking/patient/my-booking/{booking}/available-sessions', [BookingController::class, 'getAvailableSessions'])->name('patient.booking.available-sessions');
-    Route::post('/booking/patient/my-booking/{booking}/reschedule', [BookingController::class, 'reschedule'])->name('patient.booking.reschedule');
-    Route::post('/booking/patient/my-booking/{booking}/cancel', [BookingController::class, 'cancel'])->name('patient.booking.cancel');
+    Route::post('/booking/patient/my-booking/{booking}/reschedule', [BookingController::class, 'reschedule'])->middleware('throttle:10,1')->name('patient.booking.reschedule');
+    Route::post('/booking/patient/my-booking/{booking}/cancel', [BookingController::class, 'cancel'])->middleware('throttle:10,1')->name('patient.booking.cancel');
     Route::post('/booking/patient/my-booking/{booking}/review', [BookingController::class, 'storeReview'])->name('patient.booking.review');
 
     // Fitur : Profile

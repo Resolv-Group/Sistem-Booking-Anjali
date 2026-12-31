@@ -506,7 +506,8 @@ class BookingController extends Controller
                 ];
             });
 
-        $patients = Pasien::select('id', 'nama_pasien', 'pasien_public_id', 'tanggal_lahir', 'no_telp')->orderBy('nama_pasien')->get();
+        // Minimize PII exposed to client-side booking form (no full phone/DOB dump)
+        $patients = Pasien::select('id', 'nama_pasien', 'pasien_public_id')->orderBy('nama_pasien')->get();
 
         $currentUser = auth()->user();
         $currentPasien = $currentUser ? $currentUser->pasien : null;
@@ -588,14 +589,37 @@ class BookingController extends Controller
         $primaryPasien = $primaryUser->pasien;
 
         $patientsData = json_decode($request->patients_data, true);
-        if (empty($patientsData)) {
-            return redirect()->back()->with('error', 'Data pasien tidak valid.');
+        $slotsRequired = (int) $request->slots;
+        if (!is_array($patientsData) || empty($patientsData) || count($patientsData) !== $slotsRequired) {
+            return redirect()->back()->with('error', 'Data pasien tidak valid atau tidak sesuai jumlah slot yang dipilih.');
         }
 
-        // Capacity check
-        $session = TherapistSession::findOrFail($request->terapis_sesi_id);
-        $session->load('bookings.bookingPatients');
-        $slotsRequired = (int) $request->slots;
+        // Pre-validate session exists, is open, not in the past, and services belong to its therapist
+        $session = TherapistSession::with(['bookings.bookingPatients', 'therapist.layanans'])->findOrFail($request->terapis_sesi_id);
+        if ($session->status !== 'terbuka' || $session->tanggal_sesi < now()->toDateString()) {
+            return redirect()->back()->with('error', 'Sesi terapis tidak tersedia atau sudah lewat.');
+        }
+        $allowedLayananIds = $session->therapist ? $session->therapist->layanans->pluck('id')->all() : [];
+        foreach ($patientsData as $slotData) {
+            $slotServices = $slotData['services'] ?? [];
+            if (empty($slotServices) || !is_array($slotServices)) {
+                return redirect()->back()->with('error', 'Semua pasien harus memiliki minimal satu layanan.');
+            }
+            foreach ($slotServices as $lid) {
+                if (!in_array((int) $lid, $allowedLayananIds, true)) {
+                    return redirect()->back()->with('error', 'Layanan yang dipilih tidak tersedia untuk terapis ini.');
+                }
+            }
+        }
+        if ($primaryPasien) {
+            $duplicateBooking = Booking::where('booking_oleh_pasien_id', $primaryPasien->id)
+                ->where('terapis_sesi_id', $session->id)
+                ->whereIn('status', ['pending', 'approved'])
+                ->exists();
+            if ($duplicateBooking) {
+                return redirect()->back()->with('error', 'Anda sudah memiliki booking aktif untuk sesi ini.');
+            }
+        }
         if ($session->remaining_capacity < $slotsRequired) {
             return redirect()->back()->with('error', 'Kapasitas kuota sesi terapis tidak mencukupi untuk jumlah pasien yang dipilih (Kuota sisa: ' . $session->remaining_capacity . ').');
         }
@@ -649,7 +673,21 @@ class BookingController extends Controller
         }
 
         try {
-            DB::transaction(function () use ($request, $primaryUser, $primaryPasien, $patientsData, $path, $mime, $selectedRewardKey, $pointsToUse, $discountReferral) {
+            DB::transaction(function () use ($request, $primaryUser, $primaryPasien, $patientsData, $path, $mime, $selectedRewardKey, $pointsToUse, $discountReferral, $slotsRequired) {
+                // Re-lock session row inside transaction to prevent capacity race conditions (TOCTOU)
+                $lockedSession = TherapistSession::where('id', $request->terapis_sesi_id)
+                    ->lockForUpdate()
+                    ->with('bookings.bookingPatients')
+                    ->firstOrFail();
+
+                if ($lockedSession->status !== 'terbuka' || $lockedSession->tanggal_sesi < now()->toDateString()) {
+                    throw new \Exception('Sesi terapis tidak tersedia atau sudah lewat.');
+                }
+
+                if ($lockedSession->remaining_capacity < $slotsRequired) {
+                    throw new \Exception('Kapasitas kuota sesi terapis tidak mencukupi (Kuota sisa: ' . $lockedSession->remaining_capacity . ').');
+                }
+
                 $booking = Booking::create([
                     'booking_oleh_pasien_id' => $primaryPasien->id,
                     'terapis_sesi_id' => $request->terapis_sesi_id,
@@ -783,15 +821,29 @@ class BookingController extends Controller
 
         // Parse the patients_data JSON
         $patientsData = json_decode($request->patients_data, true);
+        $slotsRequired = (int) $request->slots;
 
-        if (empty($patientsData)) {
-            return redirect()->back()->with('error', 'Data pasien tidak valid.');
+        if (!is_array($patientsData) || empty($patientsData) || count($patientsData) !== $slotsRequired) {
+            return redirect()->back()->with('error', 'Data pasien tidak valid atau tidak sesuai jumlah slot.');
         }
 
-        // Check capacity
-        $session = TherapistSession::findOrFail($request->terapis_sesi_id);
-        $session->load('bookings.bookingPatients');
-        $slotsRequired = (int) $request->slots;
+        // Check session state, date, services, and capacity
+        $session = TherapistSession::with(['bookings.bookingPatients', 'therapist.layanans'])->findOrFail($request->terapis_sesi_id);
+        if ($session->status !== 'terbuka' || $session->tanggal_sesi < now()->toDateString()) {
+            return redirect()->back()->with('error', 'Sesi terapis tidak tersedia atau sudah lewat.');
+        }
+        $allowedLayananIds = $session->therapist ? $session->therapist->layanans->pluck('id')->all() : [];
+        foreach ($patientsData as $slotData) {
+            $slotServices = $slotData['services'] ?? [];
+            if (empty($slotServices) || !is_array($slotServices)) {
+                return redirect()->back()->with('error', 'Semua pasien harus memiliki minimal satu layanan.');
+            }
+            foreach ($slotServices as $lid) {
+                if (!in_array((int) $lid, $allowedLayananIds, true)) {
+                    return redirect()->back()->with('error', 'Layanan yang dipilih tidak tersedia untuk terapis ini.');
+                }
+            }
+        }
         if ($session->remaining_capacity < $slotsRequired) {
             return redirect()->back()->with('error', 'Kapasitas kuota sesi terapis tidak mencukupi untuk jumlah pasien yang dipilih (Kuota sisa: ' . $session->remaining_capacity . ').');
         }
@@ -828,18 +880,33 @@ class BookingController extends Controller
         }
 
         try {
-            DB::transaction(function () use ($request, $patientsData, $selectedRewardKey, $pointsToUse, $discountReferral, $primaryPasienModel) {
+            DB::transaction(function () use ($request, $patientsData, $selectedRewardKey, $pointsToUse, $discountReferral, $primaryPasienModel, $slotsRequired) {
+                $lockedSession = TherapistSession::where('id', $request->terapis_sesi_id)
+                    ->lockForUpdate()
+                    ->with('bookings.bookingPatients')
+                    ->firstOrFail();
+
+                if ($lockedSession->status !== 'terbuka' || $lockedSession->tanggal_sesi < now()->toDateString()) {
+                    throw new \Exception('Sesi terapis tidak tersedia atau sudah lewat.');
+                }
+
+                if ($lockedSession->remaining_capacity < $slotsRequired) {
+                    throw new \Exception('Kapasitas kuota sesi terapis tidak mencukupi (Kuota sisa: ' . $lockedSession->remaining_capacity . ').');
+                }
+
+                $adminUserId = auth()->id();
+
                 // Create the booking (no payment proof for admin — direct confirm or pending)
                 $booking = Booking::create([
                     'booking_oleh_pasien_id' => $primaryPasienModel ? $primaryPasienModel->id : null,
                     'terapis_sesi_id' => $request->terapis_sesi_id,
                     'status' => 'approved', // admin bookings skip payment verification
-                    'booking_oleh_karyawan_id' => $request->admin_id,
+                    'booking_oleh_karyawan_id' => $adminUserId,
                     'reward_referral_type' => $selectedRewardKey,
                     'poin_referral_digunakan' => $pointsToUse,
                     'diskon_referral' => $discountReferral,
                     'approved_at' => now(),
-                    'approved_by' => $request->admin_id,
+                    'approved_by' => $adminUserId,
                 ]);
 
                 if ($pointsToUse > 0 && $primaryPasienModel) {
@@ -945,6 +1012,11 @@ class BookingController extends Controller
 
     public function getAvailableSessions(Booking $booking)
     {
+        $user = auth()->user();
+        if (!$user || !$user->pasien || $booking->booking_oleh_pasien_id !== $user->pasien->id) {
+            return response()->json(['error' => 'Akses ditolak. Booking ini bukan milik Anda.'], 403);
+        }
+
         $therapistId = $booking->session->terapis_id;
         $bookingPatientsCount = $booking->bookingPatients->unique('pasien_id')->count();
 
@@ -974,31 +1046,43 @@ class BookingController extends Controller
 
     public function reschedule(Request $request, Booking $booking)
     {
+        $user = auth()->user();
+        if (!$user || !$user->pasien || $booking->booking_oleh_pasien_id !== $user->pasien->id) {
+            return response()->json(['error' => 'Akses ditolak. Booking ini bukan milik Anda.'], 403);
+        }
+
         $request->validate([
             'new_sesi_id' => 'required|exists:terapis_sesi,id',
         ]);
 
         $newSesiId = $request->new_sesi_id;
-
-        $newSession = TherapistSession::findOrFail($newSesiId);
         $bookingPatientsCount = $booking->bookingPatients->unique('pasien_id')->count();
 
-        if ($newSession->status !== 'terbuka' || $newSession->remaining_capacity < $bookingPatientsCount || $newSession->tanggal_sesi < now()->toDateString() || $newSession->terapis_id !== $booking->session->terapis_id) {
-            return response()->json(['error' => 'Sesi tidak tersedia atau kapasitas penuh.'], 422);
+        try {
+            DB::transaction(function () use ($booking, $newSesiId, $bookingPatientsCount) {
+                $newSession = TherapistSession::where('id', $newSesiId)
+                    ->lockForUpdate()
+                    ->with('bookings.bookingPatients')
+                    ->firstOrFail();
+
+                if ($newSession->status !== 'terbuka' || $newSession->remaining_capacity < $bookingPatientsCount || $newSession->tanggal_sesi < now()->toDateString() || $newSession->terapis_id !== $booking->session->terapis_id) {
+                    throw new \InvalidArgumentException('Sesi tidak tersedia atau kapasitas penuh.');
+                }
+
+                BookingRescheduleHistory::create([
+                    'booking_id' => $booking->id,
+                    'old_terapis_sesi_id' => $booking->terapis_sesi_id,
+                    'new_terapis_sesi_id' => $newSesiId,
+                    'changed_by' => auth()->id(),
+                ]);
+
+                $booking->update([
+                    'terapis_sesi_id' => $newSesiId
+                ]);
+            });
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['error' => $e->getMessage()], 422);
         }
-
-        DB::transaction(function () use ($booking, $newSesiId) {
-            BookingRescheduleHistory::create([
-                'booking_id' => $booking->id,
-                'old_terapis_sesi_id' => $booking->terapis_sesi_id,
-                'new_terapis_sesi_id' => $newSesiId,
-                'changed_by' => auth()->id(),
-            ]);
-
-            $booking->update([
-                'terapis_sesi_id' => $newSesiId
-            ]);
-        });
 
         return response()->json([
             'success' => true,
@@ -1008,6 +1092,11 @@ class BookingController extends Controller
 
     public function cancel(Booking $booking)
     {
+        $user = auth()->user();
+        if (!$user || !$user->pasien || $booking->booking_oleh_pasien_id !== $user->pasien->id) {
+            return response()->json(['error' => 'Akses ditolak. Booking ini bukan milik Anda.'], 403);
+        }
+
         if (!in_array($booking->status, ['pending', 'approved'])) {
             return response()->json(['error' => 'Booking tidak dapat dibatalkan.'], 422);
         }
@@ -1038,21 +1127,44 @@ class BookingController extends Controller
             abort(403, 'Akses ditolak. Silakan login terlebih dahulu.');
         }
 
+        // Enforce authorization: owning patient, same-branch admin_kolaborasi, or admin_global
+        $isOwnerPatient = $user->role === UserRole::PATIENT
+            && $user->pasien
+            && (
+                $booking->booking_oleh_pasien_id === $user->pasien->id
+                || $booking->bookingPatients()->where('pasien_id', $user->pasien->id)->exists()
+            );
+
+        $isBranchAdmin = $user->role === UserRole::ADMIN_KOLABORASI
+            && $user->karyawan
+            && $booking->session
+            && $user->karyawan->kolaborasi_id === $booking->session->kolaborasi_id;
+
+        $isGlobalAdmin = $user->role === UserRole::ADMIN_GLOBAL;
+
+        if (!$isOwnerPatient && !$isBranchAdmin && !$isGlobalAdmin) {
+            abort(403, 'Akses ditolak. Anda tidak memiliki izin melihat bukti transfer ini.');
+        }
+
         if (!$booking->bukti_transfer_booking_path) {
             abort(404, 'File bukti transfer tidak ditemukan.');
         }
 
-        // Try reading as file path first (backward compatibility)
-        $filePath = storage_path('app/public/' . $booking->bukti_transfer_booking_path);
-        if (file_exists($filePath)) {
+        // Try reading as file path first (backward compatibility, prevent path traversal)
+        $rawPath = $booking->bukti_transfer_booking_path;
+        $isSafeRelativePath = !str_contains($rawPath, '..') && strlen($rawPath) < 255 && !str_contains($rawPath, "\0");
+        $filePath = $isSafeRelativePath ? storage_path('app/public/' . ltrim($rawPath, '/\\')) : '';
+        if ($isSafeRelativePath && file_exists($filePath) && is_file($filePath)) {
             $file = file_get_contents($filePath);
             $type = mime_content_type($filePath);
         } else {
             // Assume it's a base64 encoded string stored in DB
-            $file = base64_decode($booking->bukti_transfer_booking_path);
+            $file = base64_decode($rawPath);
             $type = $booking->bukti_transfer_booking_mime ?? 'image/jpeg';
         }
 
-        return response($file, 200)->header("Content-Type", $type);
+        return response($file, 200)
+            ->header("Content-Type", $type)
+            ->header("X-Content-Type-Options", "nosniff");
     }
 }

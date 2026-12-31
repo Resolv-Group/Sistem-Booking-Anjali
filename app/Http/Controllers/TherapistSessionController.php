@@ -128,7 +128,12 @@ class TherapistSessionController extends Controller
      */
     public function startSession($id)
     {
-        $bp = BookingPatient::findOrFail($id);
+        $therapist = auth()->user()?->karyawan;
+        $bp = BookingPatient::with('booking.session')->findOrFail($id);
+        if (!$therapist || !$bp->booking?->session || $bp->booking->session->terapis_id !== $therapist->id) {
+            abort(403, 'Akses ditolak. Sesi ini bukan milik Anda.');
+        }
+
         BookingPatient::where('booking_id', $bp->booking_id)
             ->where('pasien_id', $bp->pasien_id)
             ->update([
@@ -146,7 +151,11 @@ class TherapistSessionController extends Controller
      */
     public function catatanForm($id)
     {
+        $therapist = auth()->user()?->karyawan;
         $bp = BookingPatient::with(['pasien', 'layanan', 'booking.session', 'rekamMedis', 'rekamMedis.fotos'])->findOrFail($id);
+        if (!$therapist || !$bp->booking?->session || $bp->booking->session->terapis_id !== $therapist->id) {
+            abort(403, 'Akses ditolak. Sesi ini bukan milik Anda.');
+        }
 
         $rekamMedis = $bp->rekamMedis;
         if (!$rekamMedis) {
@@ -172,7 +181,11 @@ class TherapistSessionController extends Controller
      */
     public function saveCatatan(Request $request, $id)
     {
-        $bp = BookingPatient::findOrFail($id);
+        $therapist = auth()->user()?->karyawan;
+        $bp = BookingPatient::with('booking.session')->findOrFail($id);
+        if (!$therapist || !$bp->booking?->session || $bp->booking->session->terapis_id !== $therapist->id) {
+            abort(403, 'Akses ditolak. Sesi ini bukan milik Anda.');
+        }
 
         try {
             DB::transaction(function () use ($request, $bp) {
@@ -182,7 +195,16 @@ class TherapistSessionController extends Controller
                     $rekamMedis = new RekamMedis(['booking_pasien_id' => $bp->id]);
                 }
 
-                $inputData = $request->except(['_token', 'ringkasan_sesi', 'action_type', 'status_pasien_action', 'status_pasien_radio', 'deleted_fotos', 'foto', 'golongan_darah', 'tinggi_badan', 'berat_badan']);
+                // Explicit allow-list of medical record fields (prevents mass assignment)
+                $inputData = $request->only([
+                    'tensi_sys', 'tensi_dia', 'tensi_pulse',
+                    'area_tubuh', 'area_leher', 'area_dada', 'area_perut',
+                    'area_tangan', 'area_kaki', 'area_punggung', 'area_pinggang',
+                    'makan_suhu', 'makan_rasa', 'minum_suhu', 'minum_tipe',
+                    'keringat', 'bab_kapan', 'bab_bentuk', 'bak_frekuensi', 'bak_warna',
+                    'skala_nyeri', 'tingkat_perbaikan', 'goal_terapi',
+                    'saran_rekomendasi', 'catatan_khusus', 'catatan_terapis',
+                ]);
                 $rekamMedis->fill($inputData);
                 $rekamMedis->save();
 

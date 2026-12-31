@@ -173,7 +173,17 @@ class AdminKolaborasiController extends Controller
 
     public function PatientDetail($id)
     {
-        $patient = Pasien::findOrFail($id);
+        $user = auth()->user();
+        if (!$user || !$user->karyawan) {
+            abort(403, 'Akses ditolak.');
+        }
+
+        $cabangId = $user->karyawan->kolaborasi_id;
+        $patient = Pasien::where('id', $id)
+            ->whereHas('bookingPatients.booking.session', function ($q) use ($cabangId) {
+                $q->where('kolaborasi_id', $cabangId);
+            })
+            ->firstOrFail();
 
         $bookings = BookingPatient::where('pasien_id', $id)
             ->with(['booking.session.therapist', 'booking.session.kolaborasi', 'layanan'])
